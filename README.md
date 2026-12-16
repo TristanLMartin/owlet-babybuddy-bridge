@@ -6,8 +6,13 @@ sleep as an entry in [Baby Buddy](https://github.com/babybuddy/babybuddy) (teste
 with Baby Buddy 2.x). Light, deep, brief-awake and unobserved durations are written into
 the entry's notes as sampled estimates.
 
-It does **not** copy pulse or oxygen values, never sends commands to the sock, and
-does not replace the Owlet app's alerts. It is retrospective tracking only.
+It does **not** copy pulse or oxygen values into Baby Buddy, never sends commands to
+the sock, and does not replace the Owlet app's alerts. Baby Buddy gets retrospective
+sleep tracking only.
+
+Optional extras, all off by default (see [Live file, timer and feedings](#live-file-timer-and-feedings)):
+a small live JSON file a dashboard can read, a running Baby Buddy timer while the
+baby is asleep, and ending a sleep as soon as a Baby Buddy feeding timer starts.
 
 > The Owlet API is unofficial and may change. The Owlet adapter is isolated in
 > `fetch_reading()`, and `bridge.py probe` prints a sanitized view of the fields
@@ -24,7 +29,8 @@ does not replace the Owlet app's alerts. It is retrospective tracking only.
    quotes, is double-quoted instead with `\`, `"` and `$` escaped. Multi-line values are
    refused).
 3. Set `BABYBUDDY_URL` and `TZ` in `.env` (see [Configuration](#configuration)).
-4. `mkdir -p data && sudo chown 1000:1000 data`, then `docker compose build`.
+4. `mkdir -p data live && sudo chown 1000:1000 data live`, then `docker compose build`.
+   (`live/` is only written when `LIVE_FILE` is set.)
 5. Check the sock is visible: `docker compose run --rm bridge python bridge.py probe`.
    It prints field names, sleep state, timestamp, model and only the last four
    characters of the serial. With several socks, set `OWLET_DSN`.
@@ -38,6 +44,12 @@ does not replace the Owlet app's alerts. It is retrospective tracking only.
 If Baby Buddy runs in a different Compose project, either attach the bridge to
 that project's network or point `BABYBUDDY_URL` at an address the container can
 reach (e.g. `http://host.docker.internal:8000` with an `extra_hosts` entry).
+
+### Upgrading
+
+Existing installs need the new `live/` folder before enabling `LIVE_FILE`: otherwise
+Docker creates it owned by root and the bridge (user 1000) can't write to it. Run
+`mkdir -p live && sudo chown 1000:1000 live`, then `docker compose build && docker compose up -d`.
 
 ## Configuration
 
@@ -57,6 +69,16 @@ All settings are environment variables, read from `.env`.
 | `NAP_START_HOUR` / `NAP_END_HOUR` | no | `9` / `17` | Sleeps starting in this local window (whole hours)... |
 | `NAP_MAX_HOURS` | no | `2.5` | ...and shorter than this many hours (decimals allowed) are marked as naps |
 | `STATE_DB` | no | `/data/bridge.sqlite3` | Local SQLite state |
+| `LIVE_FILE` | no | empty (off) | Path of the live JSON snapshot, e.g. `/live/owlet.json` (existing installs: `mkdir -p live && sudo chown 1000:1000 live` first, see [Upgrading](#upgrading)) |
+| `LIVE_SECONDS` | no | `POLL_SECONDS` | Live file refresh interval (15 s minimum, `POLL_SECONDS` maximum). Below `POLL_SECONDS` the bridge polls Owlet's cloud this often |
+| `LIVE_TIMER` | no | `false` | `true` keeps a running Baby Buddy timer during an open sleep (needs `SYNC_ENABLED=true`) |
+| `LIVE_TIMER_NAME` | no | `Monitor sleep (auto)` | Name of that timer; the bridge owns every timer of the child with this name |
+| `FEEDING_ENDS_SLEEP` | no | `false` | `true` lets a running Baby Buddy feeding timer end an open sleep (needs `SYNC_ENABLED=true`) |
+| `FEEDING_TIMER_PATTERN` | no | `feed\|nurs\|breast\|bottle` | Case-insensitive regular expression for feeding timer names |
+
+Empty values fall back to the defaults. The `true`/`false` settings accept only `true` as on.
+A `LIVE_SECONDS` that isn't a whole number or a `FEEDING_TIMER_PATTERN` that isn't a valid
+regular expression logs a warning and uses the default.
 
 ## How sessions are built
 
@@ -94,6 +116,92 @@ If Owlet rejects the stored refresh token (for example after a password change),
 the bridge clears its cached tokens and logs in again with the email and
 password, backing off from 30 s to 30 min. After changing the Owlet password,
 update `.env` and recreate the container.
+
+## Live file, timer and feedings
+
+These are independent and all off by default. The live file reuses the Owlet payload of
+each poll, so at the default `LIVE_SECONDS` (= `POLL_SECONDS`) it adds no Owlet requests.
+`LIVE_SECONDS` below `POLL_SECONDS` polls Owlet's cloud that often instead (see below).
+The timer and feeding rule only make Baby Buddy requests.
+
+### Live file (`LIVE_FILE`)
+
+Each poll replaces the file atomically (write a temporary file, then rename; mode 644),
+so a reader never sees a half-written file. It is a single JSON object of a few hundred
+bytes, with Unix timestamps in seconds and `null` for anything unknown:
+
+```json
+{"polled_at": 1704078600, "at": 1704078598, "worn": true, "charging": false, "base_on": true,
+ "stage": "deep", "o2": 98, "o2_avg": 97, "hr": 121, "battery": 64, "battery_min": 500,
+ "movement": 58, "movement_raw": 72,
+ "asleep_since": 1704078000, "waking_since": null, "settling_since": null, "alerts": []}
+```
+
+| Field | Meaning |
+|---|---|
+| `polled_at` / `at` | When the bridge polled / the sock's own timestamp for the reading |
+| `worn` / `charging` / `base_on` | Sock on the baby and reading / sock on the charger / base station on |
+| `stage` | `awake`, `light` or `deep` (`null` unless worn) |
+| `o2`, `o2_avg`, `hr` | Oxygen %, Owlet's 10-minute oxygen average, heart rate (`null` unless worn or out of range) |
+| `battery` / `battery_min` | Sock battery % and Owlet's estimate of minutes left |
+| `movement` / `movement_raw` | Owlet's 0–100 movement meter / its raw movement level |
+| `asleep_since` | Start of the bridge's confirmed open sleep (what Baby Buddy will get) |
+| `waking_since` | First awake reading of an open sleep, before the 15 minutes that confirm waking |
+| `settling_since` | First asleep reading before the 5 minutes that confirm a sleep |
+| `alerts` | Active Owlet alert flags, e.g. `"low oxygen"`, `"sock disconnected"` |
+
+It holds no names, account details or serial numbers. A dashboard or script can read it
+from a read-only mount of `./live`; treat a `polled_at` more than a few minutes old as
+"not reporting". The live file is a convenience display only: it is **not** a monitor and
+does not replace the Owlet app's alerts.
+
+`LIVE_SECONDS` sets how often the file is refreshed. Each refresh is a request to Owlet's
+cloud, so `LIVE_SECONDS` below `POLL_SECONDS` polls Owlet's cloud that often (minimum 15 s,
+the same as `POLL_SECONDS`). Owlet's API is unofficial and may rate-limit or block accounts
+that poll too often, so keep it at `POLL_SECONDS` unless you need a faster display. The
+sleep pipeline, SQLite and Baby Buddy stay on `POLL_SECONDS` whatever it is; after a poll
+error the bridge waits `POLL_SECONDS`.
+
+### Baby Buddy sleep timer (`LIVE_TIMER`)
+
+Baby Buddy has no open-ended sleep entry, so with `LIVE_TIMER=true` (and
+`SYNC_ENABLED=true`) the bridge mirrors its open sleep as a running Baby Buddy timer named
+`LIVE_TIMER_NAME`, started at the sleep's confirmed start. When the sleep ends the timer is
+**deleted** (never saved as an entry) and the finished sleep is imported as usual. Baby
+Buddy is only called when the open sleep starts, moves or ends, and a failed call is
+retried on the next poll. On startup a leftover timer from a crash is removed.
+
+- Do not "stop and save" this timer as a sleep in the Baby Buddy app: the bridge's own
+  import would then overlap it and be held for review instead of written.
+- The bridge treats every timer of this child with exactly `LIVE_TIMER_NAME` as its own
+  (it may move or delete it), so use a name you don't use for anything else. Timers of
+  other children, or with no child set, are never touched.
+- If you turn `LIVE_TIMER` off while a timer is running, delete that timer by hand.
+
+### A feeding ends an open sleep (`FEEDING_ENDS_SLEEP`)
+
+Normally an open sleep ends after 15 minutes of awake readings. With
+`FEEDING_ENDS_SLEEP=true` (and `SYNC_ENABLED=true`), while a sleep is open or settling the
+bridge also checks Baby Buddy (read-only) for a running timer of this child whose name
+matches `FEEDING_TIMER_PATTERN` (default: anything containing feed, nurs, breast or
+bottle; the bridge's own sleep timer never counts). A timer with no child set is ignored,
+and so is one that starts more than 5 minutes in the future (a clock problem; the bridge
+logs a warning). If one is running:
+
+- An open sleep ends at once: at the first observed awake reading if there was one,
+  otherwise at the feeding timer's start, or now if that is slightly in the future (the
+  sock often still reads light sleep while the baby feeds). The entry's notes say which.
+  This is the same end the 15-minute rule would have saved, only sooner, and the live
+  timer stops with it.
+- A feeding timer that started before the sleep did never ends that sleep.
+- While the feeding timer runs, asleep readings do not start or confirm a new sleep; once
+  it is stopped, a new sleep is confirmed after the usual 5 minutes.
+
+Stop feeding timers when the feed ends: a feeding timer left running stops new sleeps
+from being recorded while the setting is on.
+
+The resulting entry goes through the same safe import as any other (overlap check and
+duplicate marker below).
 
 ## Operations
 

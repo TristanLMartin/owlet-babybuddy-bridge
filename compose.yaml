@@ -17,6 +17,8 @@ services:
       STATE_DB: /data/bridge.sqlite3
     volumes:
       - ./data:/data
+      # only used when LIVE_FILE=/live/owlet.json; a dashboard can mount ./live read-only
+      - ./live:/live
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]

@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -16,7 +17,8 @@ import unittest
 from unittest.mock import patch
 
 import bridge
-from bridge import (BabyBuddy, Reading, Store, discover_with_retry, fetch_reading, forget_owlet_tokens, health, parse_history_datapoint, recover_history)
+from bridge import (BabyBuddy, Reading, Store, discover_with_retry, extra_settings, fetch_reading, forget_owlet_tokens, health,
+                    live_snapshot, parse_history_datapoint, recover_history, write_live)
 import set_credentials
 
 # Values a password can hold that Compose would mangle (interpolate, decode or cut) if written carelessly.
@@ -24,6 +26,33 @@ TRICKY = ["a$b", "aéb", '"', "\\", "#", "`", " ", "p$ss wörd #1 `x` \"q\"", "i
           "\\u00e9", " lead and trail ", "tab\there", "\\\\x",
           # Compose can't read these from single quotes; they are double-quoted instead
           "a\\", "it's\\", "a\\'b", "$x\\'\"\\"]
+
+
+NOW_2024 = datetime(2024, 1, 1, 4, 0, tzinfo=timezone.utc)   # "now" for synthetic Baby Buddy timers
+
+
+class TimersOnly(BabyBuddy):
+    """Fake Baby Buddy holding a list of timers; records every request. Like a server that ignores the
+    ?child= filter, GET returns every timer of every child."""
+
+    def __init__(self, timers, child=1):
+        self.child, self.timers, self.calls = child, [dict(t) for t in timers], []
+
+    async def request(self, method, path, **kwargs):
+        self.calls.append((method, path.split("?")[0]))
+        if method == "GET":
+            return {"results": [dict(t) for t in self.timers]}
+        if method == "DELETE":
+            self.timers = [t for t in self.timers if f'/{t["id"]}/' not in path]
+            return None
+        if method == "POST":
+            self.timers.append({"id": 100 + len(self.timers), **kwargs["json"]})
+            return {"id": 100}
+        return {}
+
+
+def iso_z(value):
+    return value.isoformat().replace("+00:00", "Z")
 
 
 def quiet(fn, *args):
@@ -342,6 +371,269 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(bb.calls, ["GET", "POST"])
         self.assertEqual(tuple(self.store.db.execute("SELECT status,babybuddy_id FROM sessions").fetchone()), ("sent", 42))
 
+    def test_live_snapshot_shows_vitals_only_while_worn(self):
+        payload = {"properties": {"sleep_state": 15, "last_updated": "2024/01/01 03:10:00", "low_oxygen_alert": True},
+                   "raw_properties": {"REAL_TIME_VITALS": {"value": json.dumps(
+                       {"ox": 98, "oxta": 97, "hr": 121, "bat": 64, "btt": 500, "chg": 0, "sc": 2, "bso": 1, "ss": 15, "mv": 72, "mvb": 58})}}}
+        at = self.base + timedelta(minutes=10)
+        worn = live_snapshot(payload, Reading("s", at, 15), {"sleep_start": "2024-01-01T03:00:00+00:00"}, now=at)
+        self.assertEqual((worn["stage"], worn["o2"], worn["o2_avg"], worn["hr"], worn["battery"], worn["battery_min"]),
+                         ("deep", 98, 97, 121, 64, 500))
+        self.assertEqual(worn["asleep_since"], int(self.base.timestamp()))
+        self.assertEqual((worn["movement"], worn["movement_raw"]), (58, 72))
+        self.assertEqual(worn["alerts"], ["low oxygen"])
+        docked = live_snapshot(payload, Reading("s", at, 15, docked=True), {}, now=at)
+        self.assertEqual((docked["worn"], docked["charging"], docked["o2"], docked["hr"], docked["stage"], docked["battery"]),
+                         (False, True, None, None, None, 64))
+        self.assertIsNone(docked["movement"])
+        payload["raw_properties"]["REAL_TIME_VITALS"]["value"] = json.dumps({"ox": 255, "hr": 0, "bat": 64})
+        self.assertEqual(live_snapshot(payload, Reading("s", at, 8), {}, now=at)["o2"], None)
+        live_dir = Path(self.tmp.name) / "live"
+        live_dir.mkdir()
+        path = live_dir / "owlet.json"
+        write_live(path, worn)
+        self.assertEqual(json.loads(path.read_text())["hr"], 121)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(os.listdir(live_dir), ["owlet.json"])   # no temporary file left behind
+
+    def test_live_snapshot_has_no_identifiers(self):
+        payload = {"properties": {"sleep_state": 8, "last_updated": "2024/01/01 03:10:00"},
+                   "raw_properties": {"REAL_TIME_VITALS": {"value": json.dumps({"ox": 97, "hr": 120, "sc": 2})}}}
+        at = self.base + timedelta(minutes=10)
+        text = json.dumps(live_snapshot(payload, Reading("synthetic-serial-1234", at, 8), {}, now=at))
+        self.assertNotIn("synthetic-serial", text)
+        self.assertNotIn("1234", text)
+
+    def test_extra_features_are_off_by_default(self):
+        empty = {k: "" for k in ("LIVE_FILE", "LIVE_SECONDS", "LIVE_TIMER", "LIVE_TIMER_NAME",
+                                 "FEEDING_ENDS_SLEEP", "FEEDING_TIMER_PATTERN")}
+        with patch.dict("os.environ", empty):
+            got = extra_settings(30)
+        self.assertEqual((got["live_file"], got["live_seconds"], got["live_timer"], got["feeding_ends_sleep"]),
+                         (None, 30, False, False))
+        self.assertEqual(got["live_timer_name"], "Monitor sleep (auto)")
+        self.assertTrue(got["feeding_pattern"].search("Bottle feed"))
+        on = {"LIVE_FILE": "/live/owlet.json", "LIVE_SECONDS": "2", "LIVE_TIMER": "true", "LIVE_TIMER_NAME": "Sock sleep",
+              "FEEDING_ENDS_SLEEP": "TRUE", "FEEDING_TIMER_PATTERN": "^milk"}
+        with patch.dict("os.environ", on):
+            got = extra_settings(30)
+        self.assertEqual((got["live_file"], got["live_seconds"], got["live_timer"], got["live_timer_name"], got["feeding_ends_sleep"]),
+                         (Path("/live/owlet.json"), 15, True, "Sock sleep", True))   # never below 15 s (each tick polls Owlet)
+        self.assertIsNone(got["feeding_pattern"].search("Bottle"))
+        with patch.dict("os.environ", {"LIVE_FILE": "/live/owlet.json", "LIVE_SECONDS": "600"}):
+            self.assertEqual(extra_settings(30)["live_seconds"], 30)                # never slower than POLL_SECONDS
+
+    def test_live_timer_follows_open_sleep_and_only_calls_on_change(self):
+        class FakeBabyBuddy(BabyBuddy):
+            def __init__(self):
+                self.child = 1
+                self.calls = []
+                self.timers = [{"id": 5, "child": 1, "name": "Monitor sleep (auto)", "start": "2024-01-01T01:00:00Z"},
+                               {"id": 6, "child": 1, "name": "Feeding", "start": "2024-01-01T02:00:00Z"}]
+
+            async def request(self, method, path, **kwargs):
+                self.calls.append((method, path.split("?")[0]))
+                if method == "GET":
+                    return {"results": list(self.timers)}
+                if method == "DELETE":
+                    self.timers = [t for t in self.timers if f'/{t["id"]}/' not in path]
+                    return None
+                if method == "POST":
+                    self.timers.append({"id": 7, **kwargs["json"]})
+                    return {"id": 7}
+                if method == "PATCH":
+                    timer = next(t for t in self.timers if f'/{t["id"]}/' in path)
+                    timer.update(kwargs["json"])
+                return {}
+
+        bb = FakeBabyBuddy()
+        name = "Monitor sleep (auto)"
+        asyncio.run(bb.live_timer(None, name))          # startup: stale timer from a crash is removed
+        self.assertEqual([t["id"] for t in bb.timers], [6])
+        start = "2024-01-01T03:00:00+00:00"
+        asyncio.run(bb.live_timer(start, name))
+        self.assertEqual(bb.timers[-1]["start"], start)
+        self.assertEqual(bb.timers[-1]["child"], 1)
+        calls = len(bb.calls)
+        asyncio.run(bb.live_timer(start, name))         # unchanged: no requests
+        self.assertEqual(len(bb.calls), calls)
+        asyncio.run(bb.live_timer(None, name))          # woke: timer deleted, feeding timer untouched
+        self.assertEqual([t["id"] for t in bb.timers], [6])
+        self.assertEqual(bb.calls.count(("POST", "/api/timers/")), 1)   # only one timer was ever created
+
+        # Two timers with the bridge's name (e.g. after a crash): one is kept and moved to the sleep start
+        bb = FakeBabyBuddy()
+        bb.timers.append({"id": 8, "child": 1, "name": name, "start": "2024-01-01T01:30:00Z"})
+        asyncio.run(bb.live_timer(start, name))
+        mine = [t for t in bb.timers if t["name"] == name]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(bb.calls.count(("POST", "/api/timers/")), 0)
+        self.assertEqual(mine[0]["start"], start)
+
+    def test_live_timer_retries_after_a_failure(self):
+        class Flaky(BabyBuddy):
+            def __init__(self):
+                self.child, self.fail, self.posts = 1, True, 0
+
+            async def request(self, method, path, **kwargs):
+                if self.fail:
+                    raise RuntimeError("synthetic: Baby Buddy unreachable")
+                if method == "GET":
+                    return {"results": []}
+                self.posts += 1
+                return {"id": 1}
+
+        bb = Flaky()
+        start = "2024-01-01T03:00:00+00:00"
+        with self.assertRaises(RuntimeError):
+            asyncio.run(bb.live_timer(start, "Monitor sleep (auto)"))
+        bb.fail = False
+        asyncio.run(bb.live_timer(start, "Monitor sleep (auto)"))   # not remembered as done: tried again
+        self.assertEqual(bb.posts, 1)
+
+    def test_babybuddy_delete_of_missing_timer_is_not_an_error(self):
+        class Response:
+            def __init__(self, status):
+                self.status = status
+
+            async def text(self):
+                return ""
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        class Session:
+            def __init__(self, status):
+                self.status = status
+
+            def request(self, method, url, **kwargs):
+                return Response(self.status)
+
+        for status in (204, 404):
+            self.assertIsNone(asyncio.run(BabyBuddy(Session(status), "http://bb", "t", 1).request("DELETE", "/api/timers/1/")))
+        with self.assertRaises(RuntimeError):
+            asyncio.run(BabyBuddy(Session(404), "http://bb", "t", 1).request("GET", "/api/timers/"))
+
+    def test_feeding_ends_open_sleep_at_first_awake(self):
+        for minute in range(7):
+            self.sample(minute)              # asleep, confirmed at minute 5 (start = minute 0)
+        for minute in range(7, 10):
+            self.sample(minute, 1)           # awake from minute 7, not yet 15 min
+        feed = self.base + timedelta(minutes=9)
+        self.assertTrue(self.store.finish_for_feeding("sock-test", feed))
+        row = self.store.pending()[0]
+        self.assertEqual((row["reason"], row["end"]), ("feeding_after_awake", (self.base + timedelta(minutes=7)).isoformat(timespec="seconds")))
+        self.assertIsNone(self.store._state("sock-test")["sleep_start"])
+        self.assertFalse(self.store.finish_for_feeding("sock-test", feed))   # nothing open any more
+        self.assertEqual(len(self.store.pending()), 1)
+
+    def test_feeding_while_sock_reads_sleep_ends_at_feed_start(self):
+        for minute in range(12):
+            self.sample(minute)
+        feed = self.base + timedelta(minutes=10)
+        self.assertTrue(self.store.finish_for_feeding("sock-test", feed))
+        row = self.store.pending()[0]
+        self.assertEqual((row["reason"], row["end"]), ("feeding", feed.isoformat(timespec="seconds")))
+
+    def test_feeding_before_this_sleep_does_not_end_it(self):
+        for minute in range(7):
+            self.sample(minute)
+        self.assertFalse(self.store.finish_for_feeding("sock-test", self.base - timedelta(minutes=30)))
+        self.assertIsNotNone(self.store._state("sock-test")["sleep_start"])
+        self.assertEqual(self.store.pending(), [])
+
+    def test_feeding_before_sleep_is_confirmed_writes_nothing(self):
+        for minute in range(3):
+            self.sample(minute)              # settling only (needs 5 min to confirm)
+        self.assertFalse(self.store.finish_for_feeding("sock-test", self.base + timedelta(minutes=2)))
+        self.assertEqual(self.store.pending(), [])
+
+    def test_no_new_sleep_is_confirmed_during_a_feeding(self):
+        for minute in range(12):
+            at = self.base + timedelta(minutes=minute)
+            self.store.ingest(Reading("sock-test", at, 8), now=at, hold=True)
+        st = self.store._state("sock-test")
+        self.assertIsNone(st["sleep_start"])
+        self.assertIsNone(st["candidate_start"])
+        for minute in range(12, 18):      # the feed is over: the baby can fall asleep again
+            self.sample(minute)
+        self.assertEqual(self.store._state("sock-test")["sleep_start"],
+                         (self.base + timedelta(minutes=12)).isoformat(timespec="seconds"))
+
+    def test_hold_does_not_change_an_open_sleep(self):
+        for minute in range(7):
+            self.sample(minute)
+        at = self.base + timedelta(minutes=7)
+        self.store.ingest(Reading("sock-test", at, 8), now=at, hold=True)
+        self.assertEqual(self.store._state("sock-test")["sleep_start"], self.base.isoformat(timespec="seconds"))
+
+    def test_feeding_since_reads_running_feed_timers_only(self):
+        class FakeBabyBuddy(BabyBuddy):
+            def __init__(self):
+                self.child = 1
+
+            async def request(self, method, path, **kwargs):
+                self.path = path
+                return {"results": [{"child": 1, "name": "Monitor sleep (auto)", "start": "2024-01-01T01:00:00Z"},
+                                    {"child": 1, "name": "Feeding", "start": "2024-01-01T03:10:00Z"},
+                                    {"child": 1, "name": "Bottle", "start": "2024-01-01T03:20:00Z"},
+                                    {"child": 1, "name": "Tummy time", "start": "2024-01-01T02:00:00Z"},
+                                    {"child": 1, "name": None, "start": "2024-01-01T02:30:00Z"}]}
+        bb = FakeBabyBuddy()
+        got = asyncio.run(bb.feeding_since(now=NOW_2024))
+        self.assertEqual(got, datetime(2024, 1, 1, 3, 10, tzinfo=timezone.utc))
+        self.assertIn("child=1", bb.path)
+
+        class NoFeed(FakeBabyBuddy):
+            async def request(self, method, path, **kwargs):
+                return {"results": [{"child": 1, "name": "Monitor sleep (auto)", "start": "2024-01-01T01:00:00Z"}]}
+        self.assertIsNone(asyncio.run(NoFeed().feeding_since(now=NOW_2024)))
+
+    def test_feeding_since_never_counts_the_bridges_own_timer(self):
+        class FakeBabyBuddy(BabyBuddy):
+            def __init__(self):
+                self.child = 1
+
+            async def request(self, method, path, **kwargs):
+                return {"results": [{"child": 1, "name": "Sleep before feed", "start": "2024-01-01T01:00:00Z"},
+                                    {"child": 1, "name": "Milk", "start": "2024-01-01T03:00:00Z"}]}
+        bb = FakeBabyBuddy()
+        self.assertIsNone(asyncio.run(bb.feeding_since(ignore="Sleep before feed", now=NOW_2024)))
+        self.assertEqual(asyncio.run(bb.feeding_since(re.compile("milk", re.I), "Sleep before feed", NOW_2024)),
+                         datetime(2024, 1, 1, 3, 0, tzinfo=timezone.utc))
+
+    def test_feeding_ended_sleep_is_imported_once_with_its_reason(self):
+        for minute in range(12):
+            self.sample(minute)
+        self.store.finish_for_feeding("sock-test", self.base + timedelta(minutes=10))
+        row = self.store.pending()[0]
+
+        class FakeBabyBuddy(BabyBuddy):
+            def __init__(self):
+                self.child = 1
+                self.created = []
+
+            async def request(self, method, path, **kwargs):
+                if method == "GET":
+                    return {"next": None, "results": list(self.created)}
+                self.created.append({"id": 42, **kwargs["json"]})
+                return {"id": 42}
+
+        bb = FakeBabyBuddy()
+        asyncio.run(bb.sync(self.store, row))
+        self.assertEqual(len(bb.created), 1)
+        body = bb.created[0]
+        self.assertEqual((body["start"], body["end"]), (self.base.isoformat(timespec="seconds"),
+                                                         (self.base + timedelta(minutes=10)).isoformat(timespec="seconds")))
+        self.assertIn("Ended when a feeding started", body["notes"])
+        # the POST's response was lost: a retry finds the marker instead of writing a second entry
+        asyncio.run(bb.sync(self.store, row))
+        self.assertEqual(len(bb.created), 1)
+        self.assertEqual(tuple(self.store.db.execute("SELECT status,babybuddy_id FROM sessions").fetchone()), ("sent", 42))
+
     def test_credential_prompt_preserves_babybuddy_fields(self):
         config = Path(self.tmp.name) / ".env"
         config.write_text("BABYBUDDY_TOKEN=test-token\nSYNC_ENABLED=false\nOWLET_EMAIL=\nOWLET_PASSWORD=\n")
@@ -459,6 +751,113 @@ class BridgeTest(unittest.TestCase):
         calls, tokens = asyncio.run(scenario())
         self.assertEqual(calls, ["password"])
         self.assertEqual(tokens, ("new", "fresh"))
+
+    # ---------------------------------------------------------------- audit fixes
+
+    def test_future_feeding_start_is_clamped_to_now(self):
+        for minute in range(12):
+            self.sample(minute)              # sock still reads sleep; open sleep from minute 0
+        now = self.base + timedelta(minutes=12)
+        self.assertTrue(self.store.finish_for_feeding("sock-test", now + timedelta(minutes=3), now=now))
+        row = self.store.pending()[0]
+        self.assertEqual((row["reason"], row["end"]), ("feeding", now.isoformat(timespec="seconds")))
+
+    def test_future_feeding_start_never_moves_end_past_first_awake(self):
+        for minute in range(7):
+            self.sample(minute)
+        for minute in range(7, 10):
+            self.sample(minute, 1)
+        now = self.base + timedelta(minutes=10)
+        self.assertTrue(self.store.finish_for_feeding("sock-test", now + timedelta(hours=2), now=now))
+        row = self.store.pending()[0]
+        self.assertEqual((row["reason"], row["end"]),
+                         ("feeding_after_awake", (self.base + timedelta(minutes=7)).isoformat(timespec="seconds")))
+
+    def test_feeding_timer_far_in_the_future_is_ignored_with_a_warning(self):
+        timers = [{"id": 1, "child": 1, "name": "Feeding", "start": iso_z(NOW_2024 + timedelta(minutes=30))}]
+        with self.assertLogs("owlet_bridge", "WARNING") as logs:
+            self.assertIsNone(asyncio.run(TimersOnly(timers).feeding_since(now=NOW_2024)))
+        self.assertIn("future", logs.output[0])
+        # within the allowed clock skew it still counts (finish_for_feeding then clamps it to now)
+        near = NOW_2024 + timedelta(minutes=2)
+        timers = [{"id": 1, "child": 1, "name": "Feeding", "start": iso_z(near)}]
+        self.assertEqual(asyncio.run(TimersOnly(timers).feeding_since(now=NOW_2024)), near)
+
+    def test_live_timer_never_touches_another_childs_timer(self):
+        name = "Monitor sleep (auto)"
+        other = [{"id": 9, "child": 2, "name": name, "start": "2024-01-01T01:00:00Z"},
+                 {"id": 10, "child": None, "name": name, "start": "2024-01-01T01:00:00Z"},
+                 {"id": 11, "name": name, "start": "2024-01-01T01:00:00Z"}]
+        bb = TimersOnly(other)
+        asyncio.run(bb.live_timer(None, name))                    # startup clean-up
+        self.assertEqual([t["id"] for t in bb.timers], [9, 10, 11])
+        self.assertNotIn("DELETE", [m for m, _ in bb.calls])
+        start = "2024-01-01T03:00:00+00:00"
+        asyncio.run(bb.live_timer(start, name))                   # sleep opens: our own timer is created
+        self.assertEqual(bb.calls.count(("POST", "/api/timers/")), 1)
+        self.assertNotIn("PATCH", [m for m, _ in bb.calls])       # the other child's timer was not moved
+        asyncio.run(bb.live_timer(None, name))                    # sleep ends: only our timer is deleted
+        self.assertEqual([t["id"] for t in bb.timers], [9, 10, 11])
+        self.assertEqual([m for m, _ in bb.calls].count("DELETE"), 1)
+
+    def test_feeding_since_ignores_other_and_childless_timers(self):
+        timers = [{"id": 1, "child": 2, "name": "Feeding", "start": "2024-01-01T03:00:00Z"},
+                  {"id": 2, "child": None, "name": "Bottle", "start": "2024-01-01T03:05:00Z"},
+                  {"id": 3, "name": "Nursing", "start": "2024-01-01T03:06:00Z"}]
+        self.assertIsNone(asyncio.run(TimersOnly(timers).feeding_since(now=NOW_2024)))
+        timers.append({"id": 4, "child": 1, "name": "Feeding", "start": "2024-01-01T03:30:00Z"})
+        self.assertEqual(asyncio.run(TimersOnly(timers).feeding_since(now=NOW_2024)),
+                         datetime(2024, 1, 1, 3, 30, tzinfo=timezone.utc))
+
+    def test_write_live_replaces_a_symlink_instead_of_following_it(self):
+        d = Path(self.tmp.name)
+        live = d / "live"
+        live.mkdir()
+        victim = d / "victim.txt"
+        victim.write_text("keep me")
+        path = live / "owlet.json"
+        path.symlink_to(victim)
+        (live / "owlet.json.tmp").symlink_to(victim)              # the old fixed temporary name
+        write_live(path, {"hr": 120})
+        self.assertEqual(victim.read_text(), "keep me")
+        self.assertFalse(path.is_symlink())
+        self.assertEqual(json.loads(path.read_text()), {"hr": 120})
+        self.assertEqual(sorted(os.listdir(live)), ["owlet.json", "owlet.json.tmp"])
+
+    def test_write_live_failure_leaves_no_temporary_file(self):
+        live = Path(self.tmp.name) / "live"
+        live.mkdir()
+        with self.assertRaises(TypeError):
+            write_live(live / "owlet.json", {"bad": object()})    # not JSON-serialisable
+        self.assertEqual(os.listdir(live), [])
+
+    def test_live_seconds_below_fifteen_is_raised_to_fifteen(self):
+        with patch.dict("os.environ", {"LIVE_FILE": "/live/owlet.json", "LIVE_SECONDS": "5"}):
+            self.assertEqual(extra_settings(30)["live_seconds"], 15)
+        with patch.dict("os.environ", {"LIVE_FILE": "/live/owlet.json", "LIVE_SECONDS": "20"}):
+            self.assertEqual(extra_settings(30)["live_seconds"], 20)
+        with patch.dict("os.environ", {"LIVE_FILE": "", "LIVE_SECONDS": "20"}):
+            self.assertEqual(extra_settings(30)["live_seconds"], 30)   # no live file: no extra polling
+
+    def test_bad_extra_settings_warn_and_use_defaults(self):
+        bad = {"LIVE_FILE": "/live/owlet.json", "LIVE_SECONDS": "ten", "FEEDING_TIMER_PATTERN": "feed("}
+        with patch.dict("os.environ", bad), self.assertLogs("owlet_bridge", "WARNING") as logs:
+            got = extra_settings(30)
+        self.assertEqual(got["live_seconds"], 30)
+        self.assertEqual(got["feeding_pattern"].pattern, bridge.DEFAULT_FEEDING_TIMER_PATTERN)
+        self.assertTrue(got["feeding_pattern"].search("Bottle"))
+        self.assertEqual(len(logs.output), 2)
+        self.assertTrue(any("LIVE_SECONDS" in line for line in logs.output))
+        self.assertTrue(any("FEEDING_TIMER_PATTERN" in line for line in logs.output))
+        with patch.dict("os.environ", {"LIVE_FILE": "/live/owlet.json", "LIVE_SECONDS": "2.5"}), \
+             self.assertLogs("owlet_bridge", "WARNING"):
+            self.assertEqual(extra_settings(30)["live_seconds"], 30)
+
+    def test_env_example_comments_are_on_their_own_lines(self):
+        """Compose reads `KEY= # note` as the value "# note", so no setting line may carry a comment."""
+        for line in (Path(__file__).parent / ".env.example").read_text().splitlines():
+            if line and not line.startswith("#"):
+                self.assertRegex(line, r"^[A-Z_]+=[^#\s]*$", line)
 
 
 if __name__ == "__main__":

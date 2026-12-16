@@ -3,6 +3,10 @@
 
 No Baby Buddy writes occur until SYNC_ENABLED=true. Unknown or stale Owlet data
 never counts as waking. All timestamps stored in SQLite are UTC.
+
+Optional extras, all off by default: a live JSON snapshot for dashboards (LIVE_FILE),
+a running Baby Buddy timer while a sleep is open (LIVE_TIMER), and ending an open sleep
+when a Baby Buddy feeding timer starts (FEEDING_ENDS_SLEEP). See README.md.
 """
 
 from __future__ import annotations
@@ -16,8 +20,10 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
+import tempfile
 import time
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -36,6 +42,14 @@ NAP_END_HOUR = int(os.getenv("NAP_END_HOUR") or "17")
 NAP_MAX_HOURS = float(os.getenv("NAP_MAX_HOURS") or "2.5")
 
 LOG = logging.getLogger("owlet_bridge")
+DEFAULT_LIVE_TIMER_NAME = "Monitor sleep (auto)"
+# Running Baby Buddy timers whose name matches this (case-insensitive) count as a feeding.
+DEFAULT_FEEDING_TIMER_PATTERN = r"feed|nurs|breast|bottle"
+# A feeding timer may start this far in the future (clock skew) and still count, clamped to now;
+# one starting later than that is ignored.
+TIMER_FUTURE_SKEW = timedelta(minutes=5)
+# Fastest allowed Owlet cloud poll for the live file, the same as the POLL_SECONDS minimum.
+MIN_LIVE_SECONDS = 15
 UTC = timezone.utc
 ASLEEP = {8, 15}  # Owlet v3: light and deep sleep
 AWAKE = 1
@@ -136,6 +150,29 @@ class Store:
                      last_sleep_at=None, unavailable_start=None)
         return result
 
+    def finish_for_feeding(self, device: str, feed_start: datetime, now: datetime | None = None) -> bool:
+        """A feeding started during an open sleep, so the baby is up. End the sleep now instead of after
+        15 minutes of awake readings: at the first observed awake time, else at the feeding's start. The
+        end is what the 15-minute rule would have saved; it just arrives sooner (and the live timer stops).
+        A feeding start in the future (clock skew) is clamped to now, so the sleep never ends in the future."""
+        state = self._state(device)
+        if not state["sleep_start"]:
+            return False
+        now = now or datetime.now(UTC)
+        feed_start = min(feed_start.astimezone(UTC), now.astimezone(UTC))
+        start = parse_time(state["sleep_start"])
+        ends = [t for t in (parse_time(state["wake_start"]) if state["wake_start"] else None, feed_start) if t]
+        end = min(ends)
+        if end - start < timedelta(minutes=1):
+            return False   # the feeding began before this sleep did: not this sleep's end
+        reason = "feeding_after_awake" if state["wake_start"] and parse_time(state["wake_start"]) == end else "feeding"
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO sessions(device,start,end,status,reason) VALUES(?,?,?,?,?)",
+                            (device, state["sleep_start"], iso(end), "pending", reason))
+            self.db.execute("""UPDATE device_state SET candidate_start=NULL,sleep_start=NULL,wake_start=NULL,
+                last_sleep_at=NULL,unavailable_start=NULL WHERE device=?""", (device,))
+        return True
+
     def expire_unavailable(self, now: datetime | None = None) -> int:
         """Finish observed sleep even when removal stops source updates entirely."""
         now = now or datetime.now(UTC)
@@ -152,8 +189,10 @@ class Store:
                     count += 1
         return count
 
-    def ingest(self, reading: Reading, now: datetime | None = None) -> str:
-        """Process one observation. Only a new device timestamp changes state."""
+    def ingest(self, reading: Reading, now: datetime | None = None, hold: bool = False) -> str:
+        """Process one observation. Only a new device timestamp changes state. `hold`: a feeding is running
+        (Baby Buddy timer), so asleep readings don't start or confirm a new sleep (the sock often reads light
+        sleep during a feed)."""
         if reading.at.tzinfo is None:
             raise ValueError("Owlet reading has no timezone")
         at = reading.at.astimezone(UTC)
@@ -188,7 +227,9 @@ class Store:
             else:
                 state["unavailable_start"] = None
             if valid:
-                if reading.state in ASLEEP:
+                if reading.state in ASLEEP and hold and not state["sleep_start"]:
+                    state["candidate_start"] = None
+                elif reading.state in ASLEEP:
                     if not state["sleep_start"]:
                         if not state["candidate_start"]:
                             state["candidate_start"] = iso(at)
@@ -260,21 +301,127 @@ def source_timestamp(properties: dict) -> datetime:
     return datetime.strptime(stamp, "%Y/%m/%d %H:%M:%S").replace(tzinfo=UTC)
 
 
-async def fetch_reading(api, device) -> Reading:
-    payload = await device.update_properties()
+def raw_vitals(payload: dict) -> dict:
+    raw = payload.get("raw_properties", {}).get("REAL_TIME_VITALS", {}).get("value", {})
+    vitals = json.loads(raw) if isinstance(raw, str) else raw
+    return vitals if isinstance(vitals, dict) else {}
+
+
+def reading_from_payload(serial: str, payload: dict) -> Reading:
     properties = payload["properties"]
     if "sleep_state" not in properties:
         raise ValueError("Owlet device has no sleep_state; adapter needs model-specific investigation")
-    raw = payload.get("raw_properties", {}).get("REAL_TIME_VITALS", {}).get("value", {})
-    vitals = json.loads(raw) if isinstance(raw, str) else raw
     return Reading(
-        device=device.serial,
+        device=serial,
         at=source_timestamp(properties),
         state=int(properties["sleep_state"]),
         sock_off=bool(properties.get("sock_off", False)),
         connected=bool(properties.get("sock_connection", 1)),
-        docked=int(vitals.get("chg", 0)) in (1, 2),
+        docked=int(raw_vitals(payload).get("chg", 0)) in (1, 2),
     )
+
+
+async def fetch_payload(device) -> dict:
+    return await device.update_properties()
+
+
+async def fetch_reading(api, device) -> Reading:
+    return reading_from_payload(device.serial, await fetch_payload(device))
+
+
+# ------------------------------------------------------------------ live snapshot
+# Written on every Owlet poll from the payload just fetched, for dashboards. With LIVE_SECONDS below
+# POLL_SECONDS the bridge polls Owlet's cloud every LIVE_SECONDS to refresh it.
+# Vitals are only shown while the sock is worn and reading.
+STATE_NAMES = {1: "awake", 8: "light", 15: "deep"}
+OWLET_ALERTS = ("low_oxygen_alert", "high_oxygen_alert", "low_heart_rate_alert",
+                "high_heart_rate_alert", "low_battery_alert", "lost_power_alert", "sock_disconnected")
+
+
+def unix(value: str | None) -> int | None:
+    return int(parse_time(value).timestamp()) if value else None
+
+
+def live_snapshot(payload: dict, reading: Reading, state: dict, now: datetime | None = None) -> dict:
+    """Small JSON-able summary: worn/charging, sleep, O2, heart rate, battery. No names or IDs."""
+    p, v = payload.get("properties", {}), raw_vitals(payload)
+    worn = reading.connected and not reading.sock_off and not reading.docked
+    num = lambda key, lo, hi: (int(v[key]) if isinstance(v.get(key), (int, float)) and lo <= v[key] <= hi else None)
+    bat = num("bat", 0, 100)
+    return {
+        "polled_at": int((now or datetime.now(UTC)).timestamp()),
+        "at": int(reading.at.timestamp()),
+        "worn": worn,
+        "charging": reading.docked,
+        "base_on": bool(v.get("bso", p.get("base_station_on", False))),
+        "stage": STATE_NAMES.get(reading.state) if worn else None,
+        "o2": num("ox", 50, 100) if worn else None,
+        "o2_avg": num("oxta", 50, 100) if worn else None,
+        "hr": num("hr", 30, 250) if worn else None,
+        "battery": bat,
+        "battery_min": num("btt", 1, 10000) if bat is not None else None,
+        # Owlet's movement meter: mvb is 0-100 (what the app shows), mv the raw level (~0-170)
+        "movement": num("mvb", 0, 100) if worn else None,
+        "movement_raw": num("mv", 0, 1000) if worn else None,
+        # the bridge's own sleep state (5 min to confirm asleep, 15 min to confirm awake)
+        "asleep_since": unix(state.get("sleep_start")),
+        "waking_since": unix(state.get("wake_start")),
+        "settling_since": unix(state.get("candidate_start")),
+        "alerts": [name.replace("_alert", "").replace("_", " ") for name in OWLET_ALERTS if p.get(name)],
+    }
+
+
+def write_live(path: Path, data: dict) -> None:
+    """Atomic replace so readers never see a half-written file. The temporary file gets a fresh,
+    exclusively created name in the same folder, and the rename replaces a symlink at `path` itself
+    instead of writing through it to wherever it points."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as out:
+            os.fchmod(out.fileno(), 0o644)
+            out.write(json.dumps(data, separators=(",", ":")))
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def env_flag(name: str) -> bool:
+    return (os.getenv(name) or "false").strip().lower() == "true"
+
+
+def extra_settings(poll_seconds: int) -> dict:
+    """Optional features. All are off unless enabled; empty values mean the default. A bad value logs a
+    warning and falls back to the default instead of stopping the bridge."""
+    live_file = (os.getenv("LIVE_FILE") or "").strip()
+    pattern_text = os.getenv("FEEDING_TIMER_PATTERN") or DEFAULT_FEEDING_TIMER_PATTERN
+    try:
+        pattern = re.compile(pattern_text, re.I)
+    except re.error as exc:
+        LOG.warning("FEEDING_TIMER_PATTERN is not a valid regular expression (%s); using the default %r",
+                    exc, DEFAULT_FEEDING_TIMER_PATTERN)
+        pattern = re.compile(DEFAULT_FEEDING_TIMER_PATTERN, re.I)
+    live_seconds = poll_seconds
+    raw = (os.getenv("LIVE_SECONDS") or "").strip()
+    if live_file and raw:
+        try:
+            wanted = int(raw)
+        except ValueError:
+            LOG.warning("LIVE_SECONDS=%r is not a whole number of seconds; using POLL_SECONDS (%ss)", raw, poll_seconds)
+        else:
+            # Every live tick is an Owlet cloud request: never faster than MIN_LIVE_SECONDS, never slower than POLL_SECONDS.
+            live_seconds = min(poll_seconds, max(MIN_LIVE_SECONDS, wanted))
+    return {
+        "live_file": Path(live_file) if live_file else None,
+        "live_seconds": live_seconds,
+        "live_timer": env_flag("LIVE_TIMER"),
+        "live_timer_name": (os.getenv("LIVE_TIMER_NAME") or "").strip() or DEFAULT_LIVE_TIMER_NAME,
+        "feeding_ends_sleep": env_flag("FEEDING_ENDS_SLEEP"),
+        "feeding_pattern": pattern,
+    }
 
 
 def parse_history_datapoint(item: dict, device: str) -> Reading | None:
@@ -376,9 +523,59 @@ class BabyBuddy:
         headers = {"Authorization": f"Token {self.token}"}
         async with self.session.request(method, self.base + path, headers=headers, **kwargs) as response:
             body = await response.text()
+            if method == "DELETE" and response.status in (204, 404):
+                return None   # gone either way
             if response.status not in (200, 201):
                 raise RuntimeError(f"Baby Buddy {method} {path.split('?')[0]} returned HTTP {response.status}: {body[:200]}")
             return json.loads(body)
+
+    async def feeding_since(self, pattern: re.Pattern | None = None, ignore: str | None = None,
+                            now: datetime | None = None) -> datetime | None:
+        """Start of this child's running feeding timer (name matches `pattern`), else None. The bridge's
+        own live timer (`ignore`) never counts, whatever its name. Only timers whose `child` is this
+        child count (the `?child=` filter is not trusted; a timer with no child never counts), and a
+        timer starting more than TIMER_FUTURE_SKEW in the future is ignored."""
+        pattern = pattern or re.compile(DEFAULT_FEEDING_TIMER_PATTERN, re.I)
+        now = now or datetime.now(UTC)
+        query = urlencode({"child": self.child, "limit": 20})
+        starts = []
+        for t in (await self.request("GET", "/api/timers/?" + query))["results"]:
+            if t.get("child") != self.child or not t.get("start") or t.get("name") == ignore \
+                    or not pattern.search(t.get("name") or ""):
+                continue
+            start = parse_time(t["start"])
+            if start - now > TIMER_FUTURE_SKEW:
+                LOG.warning("Ignoring Baby Buddy feeding timer id=%s: it starts at %s, more than %s min in the "
+                            "future (check the clocks)", t.get("id"), iso(start), int(TIMER_FUTURE_SKEW.total_seconds() // 60))
+                continue
+            starts.append(start)
+        return min(starts) if starts else None
+
+    async def live_timer(self, sleep_start: str | None, name: str):
+        """Mirror the bridge's open sleep as a running Baby Buddy timer (Baby Buddy has no open-ended
+        sleep entry). Talks to Baby Buddy only when the open sleep changes (or after a failure); the
+        finished sleep is still imported by sync(), and the timer is deleted, never saved as an entry.
+        Every timer of this child with exactly this name belongs to the bridge. Timers of another child
+        (or of no child) are never touched, even if Baby Buddy ignored the `?child=` filter."""
+        if getattr(self, "_timer_for", "unset") == sleep_start:
+            return
+        query = urlencode({"child": self.child, "limit": 50})
+        mine = [t for t in (await self.request("GET", "/api/timers/?" + query))["results"]
+                if t.get("name") == name and t.get("child") == self.child]
+        keep = None
+        for timer in mine:
+            if sleep_start and keep is None:
+                keep = timer
+            else:
+                await self.request("DELETE", f'/api/timers/{timer["id"]}/')
+        if sleep_start and keep is None:
+            await self.request("POST", "/api/timers/", json={"child": self.child, "name": name, "start": sleep_start})
+            LOG.info("Started Baby Buddy live sleep timer from %s", sleep_start)
+        elif sleep_start and abs((parse_time(keep["start"]) - parse_time(sleep_start)).total_seconds()) > 60:
+            await self.request("PATCH", f'/api/timers/{keep["id"]}/', json={"start": sleep_start})
+        elif not sleep_start and mine:
+            LOG.info("Removed Baby Buddy live sleep timer")
+        self._timer_for = sleep_start
 
     async def sync(self, store: Store, row: sqlite3.Row):
         start, end = parse_time(row["start"]), parse_time(row["end"])
@@ -408,6 +605,8 @@ class BabyBuddy:
             "monitoring_stopped_after_sleep": " Monitoring stopped; end is the last confirmed sleep observation. Actual waking time is unknown.",
             "data_gap_after_awake": " Source data gap; end is the first observed awake time before the gap.",
             "data_gap_after_sleep": " Source data gap; only sleep through the last confirmed sleep observation is included. Actual waking time is unknown.",
+            "feeding_after_awake": " Ended when a feeding started; end is the first observed awake time.",
+            "feeding": " Ended when a feeding started (Baby Buddy timer) while the sock still read sleep.",
         }.get(row["reason"], "")
         body = {
             "child": self.child, "start": iso(start), "end": iso(end), "nap": nap,
@@ -453,27 +652,64 @@ async def run():
             if not token or not child:
                 raise SystemExit("BABYBUDDY_TOKEN and BABYBUDDY_CHILD_ID required for sync")
             bb = BabyBuddy(session, os.getenv("BABYBUDDY_URL", "http://babybuddy:8000"), token, int(child))
+        extras = extra_settings(seconds)
+        live_path, live_seconds = extras["live_file"], extras["live_seconds"]
+        timer_name = extras["live_timer_name"]
+        live_timer = bb is not None and extras["live_timer"]
+        feeding_rule = bb is not None and extras["feeding_ends_sleep"]
+        for flag, on in (("LIVE_TIMER", extras["live_timer"]), ("FEEDING_ENDS_SLEEP", extras["feeding_ends_sleep"])):
+            if on and bb is None:
+                LOG.warning("%s=true is ignored while SYNC_ENABLED=false (it needs Baby Buddy)", flag)
+        if live_path and live_seconds < seconds:
+            LOG.warning("LIVE_SECONDS=%s polls Owlet's cloud every %ss instead of every %ss (POLL_SECONDS); "
+                        "Owlet may rate-limit or block accounts that poll too often", live_seconds, live_seconds, seconds)
+        LOG.info("Live file=%s every %ss; live timer=%s; feeding ends sleep=%s",
+                 live_path or "off", live_seconds, live_timer, feeding_rule)
         try:
             recovered = await recover_history(api, store, sock.serial)
             if recovered:
                 LOG.info("Recovered %s Owlet sleep-state samples from recent history", recovered)
         except Exception:
             LOG.warning("Owlet history recovery unavailable; continuing with live samples", exc_info=True)
+        # Every tick below is one Owlet cloud request. With LIVE_SECONDS below POLL_SECONDS the ticks come every
+        # LIVE_SECONDS, so Owlet is polled that often, to refresh the live file. Sleep sessions, SQLite rows and
+        # Baby Buddy stay on POLL_SECONDS whatever this is. Failures fall back to POLL_SECONDS.
         auth_failures = 0
+        last_full = float("-inf")
         while True:
+            tick = time.monotonic()
+            payload = reading = None
+            # "full" ticks (every POLL_SECONDS) run the sleep pipeline; the ticks between still poll Owlet, but only
+            # to refresh the live file
+            full = tick - last_full >= seconds - 1
+            failed = False
             try:
-                reading = await fetch_reading(api, sock)
-                latest = store.latest_at(sock.serial)
-                if latest and reading.at - latest > MAX_SAMPLE_GAP:
-                    try:
-                        recovered = await recover_history(api, store, sock.serial)
-                        if recovered:
-                            LOG.info("Filled live gap with %s Owlet history samples", recovered)
-                    except Exception:
-                        LOG.warning("Owlet gap recovery unavailable; applying review rule", exc_info=True)
-                result = store.ingest(reading)
-                if result not in ("observed", "duplicate"):
-                    LOG.info("Owlet sample %s at=%s result=%s", reading.state, iso(reading.at), result)
+                payload = await fetch_payload(sock)
+                reading = reading_from_payload(sock.serial, payload)
+                feeding = None
+                if full and feeding_rule:
+                    st = store._state(sock.serial)
+                    if st["sleep_start"] or st["candidate_start"]:
+                        try:
+                            feeding = await bb.feeding_since(extras["feeding_pattern"], timer_name)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            LOG.warning("Baby Buddy feeding check failed (%s)", exc)
+                if full:
+                    latest = store.latest_at(sock.serial)
+                    if latest and reading.at - latest > MAX_SAMPLE_GAP:
+                        try:
+                            recovered = await recover_history(api, store, sock.serial)
+                            if recovered:
+                                LOG.info("Filled live gap with %s Owlet history samples", recovered)
+                        except Exception:
+                            LOG.warning("Owlet gap recovery unavailable; applying review rule", exc_info=True)
+                    result = store.ingest(reading, hold=feeding is not None)
+                    if result not in ("observed", "duplicate"):
+                        LOG.info("Owlet sample %s at=%s result=%s", reading.state, iso(reading.at), result)
+                    if feeding and store.finish_for_feeding(sock.serial, feeding):
+                        LOG.info("Sleep ended by a feeding that started at %s", iso(feeding))
             except asyncio.CancelledError:
                 raise
             except OwletAuthenticationError as exc:
@@ -483,26 +719,44 @@ async def run():
                 LOG.warning("Owlet login rejected (%s); logging in again with saved credentials "
                             "(attempt %s)", exc, auth_failures)
                 forget_owlet_tokens(api)
+                failed = full = True
                 if auth_failures > 1:
                     await asyncio.sleep(min(30 * 2 ** (auth_failures - 1), 1800) - seconds)
             except Exception:
                 LOG.exception("Owlet bridge poll failed")
+                failed = full = True   # still finish/sync below, then wait the normal interval
             else:
                 if auth_failures:
                     LOG.info("Owlet login recovered after %s attempt(s)", auth_failures)
                 auth_failures = 0
-            try:
-                finished = store.expire_unavailable()
-                if finished:
-                    LOG.info("Saved %s observed sleep sessions after monitoring stopped", finished)
-                if bb:
-                    for row in store.pending():
-                        await bb.sync(store, row)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                LOG.exception("Owlet bridge finish/sync failed")
-            await asyncio.sleep(seconds)
+            if full:
+                last_full = tick   # the tick's start, so a slow Owlet response doesn't skip the next full tick
+                try:
+                    finished = store.expire_unavailable()
+                    if finished:
+                        LOG.info("Saved %s observed sleep sessions after monitoring stopped", finished)
+                    if bb:
+                        for row in store.pending():
+                            await bb.sync(store, row)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    LOG.exception("Owlet bridge finish/sync failed")
+            # Optional extras: never allowed to disturb the sleep pipeline above.
+            open_sleep = store._state(sock.serial)
+            if live_path and payload is not None and reading is not None:
+                try:
+                    write_live(live_path, live_snapshot(payload, reading, open_sleep))
+                except Exception:
+                    LOG.warning("Could not write live snapshot to %s", live_path, exc_info=True)
+            if live_timer and full:
+                try:
+                    await bb.live_timer(open_sleep.get("sleep_start"), timer_name)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    LOG.warning("Baby Buddy live timer update failed (%s); will retry", exc)
+            await asyncio.sleep(seconds if failed else max(1.0, live_seconds - (time.monotonic() - tick)))
 
 
 async def probe():
